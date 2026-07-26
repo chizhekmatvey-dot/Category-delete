@@ -1,0 +1,1012 @@
+# -*- coding: utf-8 -*-
+"""
+Category_Deleted.plugin
+
+Плагин для exteraGram:
+- Удаляет диалоги по категориям: каналы, группы, чаты, боты, или все.
+- Поддерживает исключения (эти диалоги не удаляются в массовом режиме).
+- Поддерживает ручной выбор: можно выбрать ровно то, что удалить.
+- Есть режим "выбрать все и снять лишнее".
+"""
+
+from typing import Any, Dict, List, Optional, Set
+
+from base_plugin import BasePlugin, MenuItemData, MenuItemType
+from client_utils import get_last_fragment, get_messages_controller, get_user_config, run_on_queue
+from android_utils import run_on_ui_thread
+from ui.alert import AlertDialogBuilder
+from ui.settings import Divider, EditText, Header, Selector, Switch, Text
+from android.widget import EditText as AndroidEditText
+
+try:
+    from ui.bulletin import BulletinHelper
+except Exception:
+    BulletinHelper = None
+
+
+__id__ = "category_deleted"
+__name__ = "Category Delete"
+__description__ = "Удаление диалогов по категориям с исключениями и ручным выбором."
+__author__ = "@local_builder"
+__version__ = "1.1.1"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.3.3"
+
+
+class CategoryDeletedPlugin(BasePlugin):
+    PAGE_SIZE = 35
+
+    def on_plugin_load(self):
+        self._selector_state: Dict[str, Any] = {}
+        self._add_menu_entries()
+        self.log("CategoryDeletedPlugin загружен")
+
+    def on_plugin_unload(self):
+        self.log("CategoryDeletedPlugin выгружен")
+
+    def create_settings(self) -> List[Any]:
+        return [
+            Header(text="Category Delete"),
+            Text(
+                text="Открыть меню удаления",
+                subtext="То же меню доступно с главного экрана через 3 точки.",
+                icon="msg_delete",
+                on_click=lambda _v: self._open_entry_menu({"source": "settings"}),
+            ),
+            Switch(
+                key="confirm_before_delete",
+                text="Подтверждать удаление",
+                default=True,
+                subtext="Отключайте только если уверены в выборе.",
+                icon="msg_help",
+            ),
+            Switch(
+                key="use_revoke_on_delete",
+                text="Пробовать удаление с revoke",
+                default=True,
+                subtext="Сначала пробует deleteDialog(dialogId, 0, true), потом fallback-варианты.",
+                icon="msg_warning",
+            ),
+            Switch(
+                key="skip_saved_messages",
+                text="Не трогать Избранное",
+                default=True,
+                subtext="Защита от случайного удаления своего облачного чата.",
+                icon="msg_saved",
+            ),
+            Selector(
+                key="sort_mode",
+                text="Сортировка списков",
+                default=0,
+                items=[
+                    "По релевантности",
+                    "От A до Z",
+                    "От Z до A",
+                    "Сначала новые",
+                    "Сначала старые",
+                ],
+                icon="msg_list",
+            ),
+            EditText(
+                key="excluded_dialog_ids",
+                hint="ID исключений (по одному на строку)",
+                default="",
+                multiline=True,
+                max_length=12000,
+            ),
+            Divider(text="Подсказка"),
+            Text(
+                text="Исключения удобнее редактировать через меню плагина",
+                subtext="Категория -> Исключения -> Сохранить",
+                icon="msg_info",
+            ),
+        ]
+
+    def _add_menu_entries(self):
+        # Primary placement users requested: main screen overflow path.
+        try:
+            self.add_menu_item(
+                MenuItemData(
+                    menu_type=MenuItemType.CHAT_ACTION_MENU,
+                    text="Category Delete",
+                    subtext="Удаление: каналы / группы / чаты / боты",
+                    icon="msg_delete",
+                    priority=12,
+                    on_click=self._open_entry_menu,
+                )
+            )
+        except Exception as err:
+            self.log(f"Не удалось добавить пункт в CHAT_ACTION_MENU: {err}")
+
+        # Fallback if chat action menu integration is not shown in a custom build.
+        try:
+            self.add_menu_item(
+                MenuItemData(
+                    menu_type=MenuItemType.DRAWER_MENU,
+                    text="Category Delete",
+                    subtext="Удаление по категориям с исключениями",
+                    icon="msg_delete",
+                    priority=4,
+                    on_click=self._open_entry_menu,
+                )
+            )
+        except Exception as err:
+            self.log(f"Не удалось добавить пункт в DRAWER_MENU: {err}")
+
+    def _open_entry_menu(self, context: Dict[str, Any]):
+        activity = self._resolve_activity(context)
+        if not activity:
+            self._notify("Не удалось открыть меню: Activity недоступна", is_error=True)
+            return
+
+        items = [
+            "Быстро удалить каналы (все в категории)",
+            "Быстро удалить группы (все в категории)",
+            "Быстро удалить личные чаты (все в категории)",
+            "Быстро удалить ботов (все в категории)",
+            "Быстро удалить все (с учетом исключений)",
+            "Ручной выбор для удаления",
+            "Сортировка списков",
+            "Управление исключениями",
+            "Показать исключения",
+        ]
+
+        dlg = AlertDialogBuilder(activity)
+        dlg.set_title("Category Delete")
+        dlg.set_message("Выберите действие")
+
+        def on_pick(bld: AlertDialogBuilder, idx: int):
+            bld.dismiss()
+            if idx == 0:
+                self._start_quick_delete(activity, "channels")
+            elif idx == 1:
+                self._start_quick_delete(activity, "groups")
+            elif idx == 2:
+                self._start_quick_delete(activity, "chats")
+            elif idx == 3:
+                self._start_quick_delete(activity, "bots")
+            elif idx == 4:
+                self._start_quick_delete(activity, "all")
+            elif idx == 5:
+                self._open_manual_delete_scope_menu(activity)
+            elif idx == 6:
+                self._open_sort_mode_menu(activity)
+            elif idx == 7:
+                self._open_exclusion_scope_menu(activity)
+            elif idx == 8:
+                self._show_exclusions_dialog(activity)
+
+        dlg.set_items(items, on_pick)
+        dlg.set_negative_button("Отмена", lambda b, _w: b.dismiss())
+        dlg.show()
+
+    def _open_sort_mode_menu(self, activity):
+        items = [
+            "По релевантности",
+            "От A до Z",
+            "От Z до A",
+            "Сначала новые",
+            "Сначала старые",
+        ]
+
+        dlg = AlertDialogBuilder(activity)
+        dlg.set_title("Сортировка")
+        dlg.set_message(f"Текущий режим: {self._sort_mode_label()}")
+
+        def on_pick(bld: AlertDialogBuilder, idx: int):
+            bld.dismiss()
+            if idx < 0 or idx > 4:
+                return
+            self.set_setting("sort_mode", int(idx), reload_settings=False)
+            self._notify(f"Сортировка: {items[idx]}")
+
+        dlg.set_items(items, on_pick)
+        dlg.set_negative_button("Назад", lambda b, _w: b.dismiss())
+        dlg.show()
+
+    def _open_manual_delete_scope_menu(self, activity):
+        items = [
+            "Каналы",
+            "Группы",
+            "Личные чаты",
+            "Боты",
+            "Все",
+        ]
+
+        dlg = AlertDialogBuilder(activity)
+        dlg.set_title("Ручной выбор")
+        dlg.set_message("Выберите категорию")
+
+        def on_pick(bld: AlertDialogBuilder, idx: int):
+            bld.dismiss()
+            scopes = ["channels", "groups", "chats", "bots", "all"]
+            if idx < 0 or idx >= len(scopes):
+                return
+            self._open_prefill_mode_menu(activity, scopes[idx])
+
+        dlg.set_items(items, on_pick)
+        dlg.set_negative_button("Назад", lambda b, _w: b.dismiss())
+        dlg.show()
+
+    def _open_prefill_mode_menu(self, activity, category: str):
+        items = [
+            "Выбирать с нуля",
+            "Выбрать все и снять лишнее",
+        ]
+
+        dlg = AlertDialogBuilder(activity)
+        dlg.set_title("Режим выбора")
+        dlg.set_message("Как начать выбор?")
+
+        def on_pick(bld: AlertDialogBuilder, idx: int):
+            bld.dismiss()
+            prefill = "none" if idx == 0 else "all"
+            self._begin_selection_flow(activity, category, selector_mode="delete", prefill_delete=prefill)
+
+        dlg.set_items(items, on_pick)
+        dlg.set_negative_button("Назад", lambda b, _w: b.dismiss())
+        dlg.show()
+
+    def _start_quick_delete(self, activity, category: str):
+        self._notify("Подготовка списка диалогов...")
+
+        def job():
+            payload = self._prepare_entries(category)
+            run_on_ui_thread(lambda: self._on_quick_payload(activity, payload, category))
+
+        run_on_queue(job)
+
+    def _on_quick_payload(self, activity, payload: Dict[str, Any], category: str):
+        if payload.get("error"):
+            self._notify(f"Ошибка загрузки списка: {payload.get('error')}", is_error=True)
+            return
+
+        entries = payload.get("entries", [])
+        if not entries:
+            self._notify("Нечего удалять по выбранной категории")
+            return
+
+        excluded = self._get_excluded_ids()
+        selected_entries = []
+        for item in entries:
+            did = int(item["id"])
+            if did in excluded:
+                continue
+            selected_entries.append(item)
+
+        if not selected_entries:
+            self._notify("Все элементы попали в исключения, удалять нечего")
+            return
+
+        self._selector_state = {
+            "activity": activity,
+            "category": category,
+            "mode": "delete",
+        }
+        self._request_delete_confirm(selected_entries, category)
+
+    def _open_exclusion_scope_menu(self, activity):
+        items = [
+            "Исключения из всех диалогов",
+            "Исключения только из каналов",
+            "Исключения только из групп",
+            "Исключения только из личных чатов",
+            "Исключения только из ботов",
+            "Очистить все исключения",
+        ]
+
+        dlg = AlertDialogBuilder(activity)
+        dlg.set_title("Управление исключениями")
+        dlg.set_message("Выберите источник")
+
+        def on_pick(bld: AlertDialogBuilder, idx: int):
+            bld.dismiss()
+            if idx == 0:
+                self._begin_selection_flow(activity, "all", selector_mode="exclude", prefill_delete="none")
+            elif idx == 1:
+                self._begin_selection_flow(activity, "channels", selector_mode="exclude", prefill_delete="none")
+            elif idx == 2:
+                self._begin_selection_flow(activity, "groups", selector_mode="exclude", prefill_delete="none")
+            elif idx == 3:
+                self._begin_selection_flow(activity, "chats", selector_mode="exclude", prefill_delete="none")
+            elif idx == 4:
+                self._begin_selection_flow(activity, "bots", selector_mode="exclude", prefill_delete="none")
+            elif idx == 5:
+                self.set_setting("excluded_dialog_ids", "", reload_settings=False)
+                self._notify("Все исключения очищены")
+
+        dlg.set_items(items, on_pick)
+        dlg.set_negative_button("Назад", lambda b, _w: b.dismiss())
+        dlg.show()
+
+    def _begin_selection_flow(self, activity, category: str, selector_mode: str, prefill_delete: str):
+        self._notify("Подготовка списка диалогов...")
+
+        def job():
+            payload = self._prepare_entries(category)
+            run_on_ui_thread(lambda: self._open_selector_from_payload(activity, payload, category, selector_mode, prefill_delete))
+
+        run_on_queue(job)
+
+    def _open_selector_from_payload(self, activity, payload: Dict[str, Any], category: str, selector_mode: str, prefill_delete: str):
+        if payload.get("error"):
+            self._notify(f"Ошибка загрузки списка: {payload.get('error')}", is_error=True)
+            return
+
+        entries = payload.get("entries", [])
+        if not entries:
+            self._notify("Подходящих диалогов не найдено")
+            return
+
+        existing_excluded = self._get_excluded_ids()
+        if selector_mode == "delete":
+            if prefill_delete == "all":
+                selected = set(int(item["id"]) for item in entries if int(item["id"]) not in existing_excluded)
+            else:
+                selected = set()
+        else:
+            selected = set(int(item["id"]) for item in entries if int(item["id"]) in existing_excluded)
+
+        self._selector_state = {
+            "activity": activity,
+            "category": category,
+            "mode": selector_mode,
+            "entries": entries,
+            "selected": selected,
+            "page": 0,
+            "search_query": "",
+        }
+        self._show_selector()
+
+    def _show_selector(self):
+        state = self._selector_state
+        activity = state.get("activity")
+        entries: List[Dict[str, Any]] = state.get("entries", [])
+        search_query = str(state.get("search_query", "") or "").strip()
+        filtered_entries = self._filter_entries(entries, search_query)
+        selected: Set[int] = state.get("selected", set())
+        page = int(state.get("page", 0))
+        mode = state.get("mode", "delete")
+        category = state.get("category", "all")
+
+        if not activity or not entries:
+            self._notify("Состояние выбора пустое", is_error=True)
+            return
+
+        if search_query and not filtered_entries:
+            self._notify("Поиск не дал результатов")
+            state["search_query"] = ""
+            filtered_entries = entries
+
+        total_pages = max(1, (len(filtered_entries) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
+        if page < 0:
+            page = 0
+        if page >= total_pages:
+            page = total_pages - 1
+        state["page"] = page
+
+        start = page * self.PAGE_SIZE
+        end = min(len(filtered_entries), start + self.PAGE_SIZE)
+        page_entries = filtered_entries[start:end]
+
+        title = "Выбор диалогов для УДАЛЕНИЯ" if mode == "delete" else "Выбор диалогов для ИСКЛЮЧЕНИЯ"
+        subtitle = (
+            f"Категория: {self._category_label(category)}\n"
+            f"Выбрано: {len(selected)} / {len(entries)}\n"
+            f"Поиск: {search_query if search_query else 'без фильтра'}\n"
+            f"Сортировка: {self._sort_mode_label()}\n"
+            f"Страница: {page + 1}/{total_pages}"
+        )
+
+        rows: List[str] = [
+            "[Готово]",
+            "[Выбрать все]",
+            "[Снять все]",
+            "[Инвертировать страницу]",
+            "[Категория]",
+            "[Поиск]",
+            "[Сброс поиска]",
+            "[Предыдущая страница]",
+            "[Следующая страница]",
+        ]
+
+        for entry in page_entries:
+            dialog_id = int(entry["id"])
+            mark = "[x]" if dialog_id in selected else "[ ]"
+            rows.append(f"{mark} {entry['title']}")
+
+        dlg = AlertDialogBuilder(activity)
+        dlg.set_title(title)
+        dlg.set_message(subtitle)
+
+        def on_row_click(bld: AlertDialogBuilder, index: int):
+            bld.dismiss()
+            self._handle_selector_click(index)
+
+        dlg.set_items(rows, on_row_click)
+        dlg.set_negative_button("Отмена", lambda b, _w: b.dismiss())
+        dlg.show()
+
+    def _handle_selector_click(self, index: int):
+        state = self._selector_state
+        entries: List[Dict[str, Any]] = state.get("entries", [])
+        search_query = str(state.get("search_query", "") or "").strip()
+        filtered_entries = self._filter_entries(entries, search_query)
+        selected: Set[int] = state.get("selected", set())
+        page = int(state.get("page", 0))
+        mode = state.get("mode", "delete")
+
+        start = page * self.PAGE_SIZE
+        end = min(len(filtered_entries), start + self.PAGE_SIZE)
+        page_entries = filtered_entries[start:end]
+        total_pages = max(1, (len(filtered_entries) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
+
+        if index == 0:
+            self._finish_selector()
+            return
+
+        if index == 1:
+            source = filtered_entries if search_query else entries
+            for item in source:
+                selected.add(int(item["id"]))
+            self._selector_state["selected"] = selected
+            self._show_selector()
+            return
+
+        if index == 2:
+            selected.clear()
+            self._selector_state["selected"] = selected
+            self._show_selector()
+            return
+
+        if index == 3:
+            for item in page_entries:
+                did = int(item["id"])
+                if did in selected:
+                    selected.remove(did)
+                else:
+                    selected.add(did)
+            self._selector_state["selected"] = selected
+            self._show_selector()
+            return
+
+        if index == 4:
+            self._open_selector_category_menu()
+            return
+
+        if index == 5:
+            self._open_search_dialog()
+            return
+
+        if index == 6:
+            self._selector_state["search_query"] = ""
+            self._selector_state["page"] = 0
+            self._show_selector()
+            return
+
+        if index == 7:
+            self._selector_state["page"] = max(0, page - 1)
+            self._show_selector()
+            return
+
+        if index == 8:
+            self._selector_state["page"] = min(total_pages - 1, page + 1)
+            self._show_selector()
+            return
+
+        local_idx = index - 9
+        if local_idx < 0 or local_idx >= len(page_entries):
+            self._show_selector()
+            return
+
+        dialog_id = int(page_entries[local_idx]["id"])
+        if dialog_id in selected:
+            selected.remove(dialog_id)
+        else:
+            selected.add(dialog_id)
+
+        self._selector_state["selected"] = selected
+        self._show_selector()
+
+    def _open_search_dialog(self):
+        state = self._selector_state
+        activity = state.get("activity")
+        if not activity:
+            self._notify("Поиск недоступен: нет Activity", is_error=True)
+            return
+
+        input_view = AndroidEditText(activity)
+        input_view.setHint("Введите текст для поиска")
+        input_view.setSingleLine(True)
+        try:
+            input_view.setText(str(state.get("search_query", "") or ""))
+            input_view.setSelection(input_view.length())
+        except Exception:
+            pass
+
+        dlg = AlertDialogBuilder(activity)
+        dlg.set_title("Поиск")
+        dlg.set_message("Поиск по названию диалога")
+        dlg.set_view(input_view)
+
+        def on_apply(bld: AlertDialogBuilder, _w: int):
+            bld.dismiss()
+            try:
+                query = str(input_view.getText().toString()).strip()
+            except Exception:
+                query = ""
+            self._selector_state["search_query"] = query
+            self._selector_state["page"] = 0
+            self._show_selector()
+
+        dlg.set_positive_button("Применить", on_apply)
+        dlg.set_negative_button("Отмена", lambda b, _w: b.dismiss())
+        dlg.show()
+
+    def _open_selector_category_menu(self):
+        state = self._selector_state
+        activity = state.get("activity")
+        mode = str(state.get("mode", "delete"))
+        if not activity:
+            self._notify("Смена категории недоступна: нет Activity", is_error=True)
+            return
+
+        items = [
+            "Каналы",
+            "Группы",
+            "Личные чаты",
+            "Боты",
+            "Все",
+        ]
+        scopes = ["channels", "groups", "chats", "bots", "all"]
+
+        dlg = AlertDialogBuilder(activity)
+        dlg.set_title("Выбор категории")
+        dlg.set_message("Выберите категорию для текущего списка")
+
+        def on_pick(bld: AlertDialogBuilder, idx: int):
+            bld.dismiss()
+            if idx < 0 or idx >= len(scopes):
+                return
+            category = scopes[idx]
+            prefill = "none"
+            if mode == "exclude":
+                prefill = "none"
+            self._begin_selection_flow(activity, category, selector_mode=mode, prefill_delete=prefill)
+
+        dlg.set_items(items, on_pick)
+        dlg.set_negative_button("Отмена", lambda b, _w: b.dismiss())
+        dlg.show()
+
+    def _filter_entries(self, entries: List[Dict[str, Any]], query: str) -> List[Dict[str, Any]]:
+        q = str(query or "").strip().lower()
+        if not q:
+            return entries
+        result: List[Dict[str, Any]] = []
+        for item in entries:
+            title = str(item.get("title", "")).lower()
+            if q in title:
+                result.append(item)
+        return result
+
+    def _finish_selector(self):
+        state = self._selector_state
+        mode = state.get("mode", "delete")
+        entries: List[Dict[str, Any]] = state.get("entries", [])
+        selected_ids: Set[int] = set(int(v) for v in state.get("selected", set()))
+        selected_entries = [item for item in entries if int(item["id"]) in selected_ids]
+
+        if mode == "exclude":
+            self._save_exclusions(selected_ids)
+            self._notify(f"Исключения сохранены: {len(selected_ids)}")
+            return
+
+        if not selected_entries:
+            self._notify("Ничего не выбрано")
+            return
+
+        self._request_delete_confirm(selected_entries, state.get("category", "all"))
+
+    def _request_delete_confirm(self, selected_entries: List[Dict[str, Any]], category: str):
+        confirm = bool(self.get_setting("confirm_before_delete", True))
+        if not confirm:
+            self._delete_selected(selected_entries, category)
+            return
+
+        activity = self._selector_state.get("activity") or self._resolve_activity({})
+        if not activity:
+            self._notify("Не удалось открыть подтверждение", is_error=True)
+            return
+
+        preview = "\n".join([f"- {item['title']}" for item in selected_entries[:8]])
+        if len(selected_entries) > 8:
+            preview += f"\n... и еще {len(selected_entries) - 8}"
+
+        dlg = AlertDialogBuilder(activity)
+        dlg.set_title("Подтверждение удаления")
+        dlg.set_message(
+            f"Категория: {self._category_label(category)}\n"
+            f"Выбрано для удаления: {len(selected_entries)}\n\n"
+            f"Предпросмотр:\n{preview}"
+        )
+        dlg.set_positive_button("Удалить", lambda b, _w: self._confirm_delete_click(b, selected_entries, category))
+        dlg.set_negative_button("Отмена", lambda b, _w: b.dismiss())
+        dlg.show()
+        try:
+            dlg.make_button_red(AlertDialogBuilder.BUTTON_POSITIVE)
+        except Exception:
+            pass
+
+    def _confirm_delete_click(self, builder: AlertDialogBuilder, selected_entries: List[Dict[str, Any]], category: str):
+        builder.dismiss()
+        self._delete_selected(selected_entries, category)
+
+    def _delete_selected(self, selected_entries: List[Dict[str, Any]], category: str):
+        messages_controller = get_messages_controller()
+        if not messages_controller:
+            self._notify("messages_controller недоступен", is_error=True)
+            return
+
+        self._notify("Удаление выбранных диалогов...")
+        use_revoke = bool(self.get_setting("use_revoke_on_delete", True))
+
+        def worker():
+            deleted = 0
+            failed = 0
+            for item in selected_entries:
+                did = int(item["id"])
+                if self._delete_dialog_compat(messages_controller, did, use_revoke):
+                    deleted += 1
+                else:
+                    failed += 1
+
+            run_on_ui_thread(
+                lambda: self._notify(
+                    f"Готово. Категория={self._category_label(category)}, удалено={deleted}, ошибок={failed}",
+                    is_error=(failed > 0),
+                )
+            )
+
+        run_on_queue(worker)
+
+    def _delete_dialog_compat(self, messages_controller: Any, dialog_id: int, revoke_flag: bool) -> bool:
+        variants = [
+            (dialog_id, 0, revoke_flag),
+            (dialog_id, 0, False),
+            (dialog_id, 0),
+        ]
+
+        for args in variants:
+            try:
+                messages_controller.deleteDialog(*args)
+                return True
+            except Exception:
+                continue
+        return False
+
+    def _prepare_entries(self, category: str) -> Dict[str, Any]:
+        try:
+            controller = get_messages_controller()
+            if not controller:
+                return {"error": "messages_controller недоступен"}
+
+            entries = self._collect_entries(controller, category)
+            entries = self._sort_entries(entries)
+            return {"entries": entries}
+        except Exception as err:
+            return {"error": str(err)}
+
+    def _collect_entries(self, controller: Any, category: str) -> List[Dict[str, Any]]:
+        dialogs = self._extract_all_dialogs(controller)
+        if not dialogs:
+            return []
+
+        own_user_id = self._get_own_user_id()
+        skip_saved = bool(self.get_setting("skip_saved_messages", True))
+
+        collected: Dict[int, Dict[str, Any]] = {}
+        for dialog in dialogs:
+            did = self._extract_dialog_id(dialog)
+            if did is None or did == 0:
+                continue
+
+            if skip_saved and own_user_id and did == own_user_id:
+                continue
+
+            info = self._resolve_dialog_info(controller, did)
+            if not info:
+                continue
+
+            dialog_category = info.get("category")
+            if category != "all" and dialog_category != category:
+                continue
+
+            collected[int(did)] = {
+                "id": int(did),
+                "title": str(info.get("title")),
+                "category": str(dialog_category),
+                "_last_date": self._extract_int(dialog, ["last_message_date", "date", "lastDate"], 0),
+                "_unread_count": self._extract_int(dialog, ["unread_count", "unreadCount"], 0),
+                "_pinned": 1 if self._extract_bool(dialog, ["pinned", "isPinned"], False) else 0,
+            }
+
+        return list(collected.values())
+
+    def _sort_entries(self, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        mode = self._get_sort_mode()
+
+        if mode == 1:
+            return sorted(entries, key=lambda item: str(item.get("title", "")).lower())
+        if mode == 2:
+            return sorted(entries, key=lambda item: str(item.get("title", "")).lower(), reverse=True)
+        if mode == 3:
+            return sorted(entries, key=lambda item: int(item.get("_last_date", 0)), reverse=True)
+        if mode == 4:
+            return sorted(entries, key=lambda item: int(item.get("_last_date", 0)))
+
+        # По релевантности: закрепленные, с непрочитанными, и более свежие сверху.
+        return sorted(
+            entries,
+            key=lambda item: (
+                int(item.get("_pinned", 0)),
+                int(item.get("_unread_count", 0)),
+                int(item.get("_last_date", 0)),
+                str(item.get("title", "")).lower(),
+            ),
+            reverse=True,
+        )
+
+    def _get_sort_mode(self) -> int:
+        try:
+            idx = int(self.get_setting("sort_mode", 0))
+        except Exception:
+            idx = 0
+        if idx < 0 or idx > 4:
+            return 0
+        return idx
+
+    def _sort_mode_label(self) -> str:
+        mode = self._get_sort_mode()
+        if mode == 1:
+            return "A-Z"
+        if mode == 2:
+            return "Z-A"
+        if mode == 3:
+            return "Новые -> старые"
+        if mode == 4:
+            return "Старые -> новые"
+        return "По релевантности"
+
+    def _extract_int(self, obj: Any, attrs: List[str], default: int) -> int:
+        for attr in attrs:
+            try:
+                value = getattr(obj, attr, None)
+                if value is None:
+                    continue
+                return int(value)
+            except Exception:
+                continue
+        return default
+
+    def _extract_bool(self, obj: Any, attrs: List[str], default: bool) -> bool:
+        for attr in attrs:
+            try:
+                value = getattr(obj, attr, None)
+                if value is None:
+                    continue
+                return bool(value)
+            except Exception:
+                continue
+        return default
+
+    def _resolve_dialog_info(self, controller: Any, did: int) -> Optional[Dict[str, str]]:
+        if did > 0:
+            user = None
+            try:
+                user = controller.getUser(did)
+            except Exception:
+                user = None
+
+            if not user:
+                return {"category": "chats", "title": f"Личный чат [{did}]"}
+
+            is_bot = bool(getattr(user, "bot", False))
+            first_name = str(getattr(user, "first_name", "") or "").strip()
+            last_name = str(getattr(user, "last_name", "") or "").strip()
+            full_name = (first_name + " " + last_name).strip() or f"Пользователь {did}"
+            username = str(getattr(user, "username", "") or "").strip()
+
+            if username:
+                full_name = f"{full_name} (@{username})"
+
+            if is_bot:
+                return {"category": "bots", "title": f"{full_name} [bot:{did}]"}
+            return {"category": "chats", "title": f"{full_name} [{did}]"}
+
+        chat_id = abs(did)
+        chat = None
+        try:
+            chat = controller.getChat(chat_id)
+        except Exception:
+            chat = None
+
+        if not chat:
+            return None
+
+        title = str(getattr(chat, "title", "") or "").strip() or f"Чат {did}"
+        if bool(getattr(chat, "broadcast", False)):
+            return {"category": "channels", "title": f"{title} [{did}]"}
+        return {"category": "groups", "title": f"{title} [{did}]"}
+
+    def _extract_all_dialogs(self, controller: Any) -> List[Any]:
+        attempts = [
+            ("getAllDialogs", tuple()),
+            ("getDialogs", tuple()),
+            ("getDialogs", (0,)),
+            ("getDialogs", (0, 0, True)),
+        ]
+
+        for method_name, args in attempts:
+            try:
+                method = getattr(controller, method_name, None)
+                if not method:
+                    continue
+                res = method(*args)
+                parsed = self._as_list(res)
+                if parsed:
+                    return parsed
+            except Exception:
+                continue
+
+        for field in ("allDialogs", "dialogs", "dialogsForward"):
+            try:
+                val = getattr(controller, field, None)
+                parsed = self._as_list(val)
+                if parsed:
+                    return parsed
+            except Exception:
+                continue
+
+        try:
+            dict_obj = getattr(controller, "dialogs_dict", None)
+            if dict_obj and hasattr(dict_obj, "values"):
+                parsed = self._as_list(dict_obj.values())
+                if parsed:
+                    return parsed
+        except Exception:
+            pass
+
+        return []
+
+    def _as_list(self, value: Any) -> List[Any]:
+        if value is None:
+            return []
+
+        if isinstance(value, list):
+            return value
+
+        try:
+            if hasattr(value, "toArray"):
+                arr = value.toArray()
+                return [item for item in arr]
+        except Exception:
+            pass
+
+        try:
+            if hasattr(value, "size") and hasattr(value, "get"):
+                size = int(value.size())
+                return [value.get(i) for i in range(size)]
+        except Exception:
+            pass
+
+        try:
+            return [item for item in value]
+        except Exception:
+            return []
+
+    def _extract_dialog_id(self, dialog_obj: Any) -> Optional[int]:
+        for attr in ("id", "dialog_id"):
+            try:
+                v = getattr(dialog_obj, attr, None)
+                if v is None:
+                    continue
+                return int(v)
+            except Exception:
+                continue
+        return None
+
+    def _show_exclusions_dialog(self, activity):
+        ids = sorted(self._get_excluded_ids())
+        if not ids:
+            text = "Исключения пока не заданы."
+        else:
+            lines = [str(v) for v in ids]
+            text = "Исключенные ID диалогов:\n" + "\n".join(lines)
+
+        dlg = AlertDialogBuilder(activity)
+        dlg.set_title("Текущие исключения")
+        dlg.set_message(text)
+        dlg.set_positive_button("ОК", lambda b, _w: b.dismiss())
+        dlg.show()
+
+    def _category_label(self, category: str) -> str:
+        if category == "channels":
+            return "каналы"
+        if category == "groups":
+            return "группы"
+        if category == "chats":
+            return "личные чаты"
+        if category == "bots":
+            return "боты"
+        return "все"
+
+    def _save_exclusions(self, ids: Set[int]):
+        serialized = "\n".join(str(v) for v in sorted(ids))
+        self.set_setting("excluded_dialog_ids", serialized, reload_settings=False)
+
+    def _get_excluded_ids(self) -> Set[int]:
+        raw = self.get_setting("excluded_dialog_ids", "")
+        if raw is None:
+            raw = ""
+
+        tokens = str(raw).replace(",", "\n").splitlines()
+        result: Set[int] = set()
+        for token in tokens:
+            value = token.strip()
+            if not value or value.startswith("#"):
+                continue
+            try:
+                result.add(int(value))
+            except Exception:
+                continue
+        return result
+
+    def _get_own_user_id(self) -> Optional[int]:
+        try:
+            uc = get_user_config()
+            if not uc:
+                return None
+            return int(uc.getClientUserId())
+        except Exception:
+            return None
+
+    def _resolve_activity(self, context: Dict[str, Any]):
+        fragment = None
+        if isinstance(context, dict):
+            fragment = context.get("fragment")
+
+        if not fragment:
+            try:
+                fragment = get_last_fragment()
+            except Exception:
+                fragment = None
+
+        if not fragment:
+            return None
+
+        try:
+            return fragment.getParentActivity()
+        except Exception:
+            return None
+
+    def _notify(self, message: str, is_error: bool = False):
+        if BulletinHelper is not None:
+            try:
+                if is_error and hasattr(BulletinHelper, "show_error"):
+                    BulletinHelper.show_error(message)
+                    return
+                if hasattr(BulletinHelper, "show_info"):
+                    BulletinHelper.show_info(message)
+                    return
+            except Exception:
+                pass
+
+        try:
+            self.log(message)
+        except Exception:
+            pass
+
+
+# Путь в приложении (зависит от сборки и меню):
+# Главный экран -> 3 точки -> Плагины -> Удаление по категориям
